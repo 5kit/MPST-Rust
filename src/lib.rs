@@ -41,18 +41,18 @@ impl<R: Role> Project<R> for End {
 
 // Generates `Project` impls for distinct role pairs (self-messaging won't compile).
 macro_rules! project {
-    ($x:ident; send$to:ident) => {
-        impl<A, P: Project<$x>> Project<$x> for Msg<$x,$to, A, P> {
+    ($x:ident; send $to:ident) => {
+        impl<A, P: Project<$x>> Project<$x> for Msg<$x, $to, A, P> {
             type Local = Send<$to, A, <P as Project<$x>>::Local>;
         }
     };
-    ($x:ident; recv$from:ident) => {
-        impl<A, P: Project<$x>> Project<$x> for Msg<$from,$x, A, P> {
+    ($x:ident; recv $from:ident) => {
+        impl<A, P: Project<$x>> Project<$x> for Msg<$from, $x, A, P> {
             type Local = Recv<$from, A, <P as Project<$x>>::Local>;
         }
     };
-    ($x:ident; skip $f:ident$t:ident) => {
-        impl<A, P: Project<$x>> Project<$x> for Msg<$f,$t, A, P> {
+    ($x:ident; skip $f:ident $t:ident) => {
+        impl<A, P: Project<$x>> Project<$x> for Msg<$f, $t, A, P> {
             type Local = <P as Project<$x>>::Local;
         }
     };
@@ -207,3 +207,14 @@ mod tests {
 
     // Verifies out-of-order arrivals are buffered per sender channel.
     #[test]
+    fn c_before_a_is_buffered() {
+        type Protocol = Msg<RoleA, RoleB, i32, Msg<RoleC, RoleB, bool, End>>;
+        let (a, b, c) = new_session::<Protocol>();
+        c.send(true).unwrap().close();
+        a.send(7).unwrap().close();
+        let (b, x) = b.recv().unwrap();
+        let (b, y) = b.recv().unwrap();
+        b.close();
+        assert_eq!((x, y), (7, true));
+    }
+}
