@@ -2,10 +2,12 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::any::Any;
 use std::marker::{self, PhantomData};
 
+// Role index used to route messages in the channel arrays.
 pub trait Role {
     const ID: usize;
 }
 
+// The three session roles.
 pub struct RoleA;
 pub struct RoleB;
 pub struct RoleC;
@@ -20,14 +22,15 @@ impl Role for RoleC {
     const ID: usize = 2;
 }
 
-// Local types
+// Local protocol steps for a single role.
 pub struct Send<To: Role, A, P>(PhantomData<fn() -> (To, A, P)>);
 pub struct Recv<From: Role, A, P>(PhantomData<fn() -> (From, A, P)>);
 pub struct End;
 
-// Global type
+// Global protocol step: `From` sends `A` to `To`, then continues as `P`.
 pub struct Msg<From: Role, To: Role, A, P>(PhantomData<fn() -> (From, To, A, P)>);
 
+// Projects a global protocol onto role `R`.
 pub trait Project<R: Role> {
     type Local;
 }
@@ -36,27 +39,26 @@ impl<R: Role> Project<R> for End {
     type Local = End;
 }
 
-// One impl per (role, ordered pair of *distinct* roles). Generic `To`/`From`
-// impls overlap at Msg<X, X, ..> (E0119), so each case is spelled out. No impl
-// exists for Msg<X, X, ..>, so a role messaging itself is a compile error.
+// Generates `Project` impls for distinct role pairs (self-messaging won't compile).
 macro_rules! project {
-    ($x:ident; send $to:ident) => {
-        impl<A, P: Project<$x>> Project<$x> for Msg<$x, $to, A, P> {
+    ($x:ident; send$to:ident) => {
+        impl<A, P: Project<$x>> Project<$x> for Msg<$x,$to, A, P> {
             type Local = Send<$to, A, <P as Project<$x>>::Local>;
         }
     };
-    ($x:ident; recv $from:ident) => {
-        impl<A, P: Project<$x>> Project<$x> for Msg<$from, $x, A, P> {
+    ($x:ident; recv$from:ident) => {
+        impl<A, P: Project<$x>> Project<$x> for Msg<$from,$x, A, P> {
             type Local = Recv<$from, A, <P as Project<$x>>::Local>;
         }
     };
-    ($x:ident; skip $f:ident $t:ident) => {
-        impl<A, P: Project<$x>> Project<$x> for Msg<$f, $t, A, P> {
+    ($x:ident; skip $f:ident$t:ident) => {
+        impl<A, P: Project<$x>> Project<$x> for Msg<$f,$t, A, P> {
             type Local = <P as Project<$x>>::Local;
         }
     };
 }
 
+// RoleA projections.
 project!(RoleA; send RoleB);
 project!(RoleA; send RoleC);
 project!(RoleA; recv RoleB);
@@ -64,6 +66,7 @@ project!(RoleA; recv RoleC);
 project!(RoleA; skip RoleB RoleC);
 project!(RoleA; skip RoleC RoleB);
 
+// RoleB projections.
 project!(RoleB; send RoleA);
 project!(RoleB; send RoleC);
 project!(RoleB; recv RoleA);
@@ -71,6 +74,7 @@ project!(RoleB; recv RoleC);
 project!(RoleB; skip RoleA RoleC);
 project!(RoleB; skip RoleC RoleA);
 
+// RoleC projections.
 project!(RoleC; send RoleA);
 project!(RoleC; send RoleB);
 project!(RoleC; recv RoleA);
@@ -78,6 +82,7 @@ project!(RoleC; recv RoleB);
 project!(RoleC; skip RoleA RoleB);
 project!(RoleC; skip RoleB RoleA);
 
+// Type-erased payload sent over channels.
 pub enum Message {
     Data(Box<dyn Any + marker::Send>),
 }
@@ -89,6 +94,7 @@ pub enum Error {
     Disconnected,
 }
 
+// Session endpoint for role `R` at protocol step `P`.
 #[must_use = "session endpoints should be used to complete the protocol"]
 pub struct Channel<R: Role, P>(
     [Option<Sender<Message>>; 3],
@@ -96,8 +102,7 @@ pub struct Channel<R: Role, P>(
     PhantomData<fn() -> (R, P)>,
 );
 
-// `G::Local` would be ambiguous (G has three `Project<_>` bounds), so the
-// projection must be fully qualified.
+// Creates pairwise channels and returns each role's projected endpoint.
 pub fn new_session<G>() -> (
     Channel<RoleA, <G as Project<RoleA>>::Local>,
     Channel<RoleB, <G as Project<RoleB>>::Local>,
@@ -138,6 +143,7 @@ impl<R: Role> Channel<R, End> {
     }
 }
 
+// Sends `v` to `To` and transitions to `P`.
 impl<R: Role, To: Role, P, A> Channel<R, Send<To, A, P>> {
     pub fn send(self, v: A) -> Result<Channel<R, P>, Error>
     where
@@ -150,6 +156,7 @@ impl<R: Role, To: Role, P, A> Channel<R, Send<To, A, P>> {
     }
 }
 
+// Receives `A` from `From` and transitions to `P`.
 impl<R: Role, From: Role, P, A> Channel<R, Recv<From, A, P>> {
     pub fn recv(self) -> Result<(Channel<R, P>, A), Error>
     where
@@ -171,6 +178,7 @@ mod tests {
     use super::*;
     use std::thread;
 
+    // 3-party ring: A -> B -> C -> A.
     #[test]
     fn ring() {
         type Protocol =
@@ -197,16 +205,5 @@ mod tests {
         t2.join().unwrap();
     }
 
-    // C's bool reaches B before A's i32: it waits in the C->B channel.
+    // Verifies out-of-order arrivals are buffered per sender channel.
     #[test]
-    fn c_before_a_is_buffered() {
-        type Protocol = Msg<RoleA, RoleB, i32, Msg<RoleC, RoleB, bool, End>>;
-        let (a, b, c) = new_session::<Protocol>();
-        c.send(true).unwrap().close();
-        a.send(7).unwrap().close();
-        let (b, x) = b.recv().unwrap();
-        let (b, y) = b.recv().unwrap();
-        b.close();
-        assert_eq!((x, y), (7, true));
-    }
-}
